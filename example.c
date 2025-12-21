@@ -88,11 +88,15 @@ static void *render_text_sdf(void *arg) {
     // Create text object
     const char msg[] = "Hello, HUB75 SDF Scroller!  ";
     sdf_text_t *txt = api.sdf_text_create(font, msg);
-    txt->size_px = 148.0f;
+    // txt->size_px = 148.0f;
+    txt->size_px = 128.0f;
     txt->color = (RGBA){128, 255, 128, 255};
     txt->alpha = 200;
-    txt->x = txt->x0 = 180.0f;
-    txt->y = txt->y0 = 90.0f;
+    // txt->x = txt->x0 = 180.0f;
+    txt->x = txt->x0 = 90.0f;
+    // txt->y = txt->y0 = 90.0f;
+    txt->y = txt->y0 = 20.0f;
+    // txt->y = txt->y0 = 180.0f;
     txt->dir_x = -1.0f;
     txt->speed = 128.0f;
     txt->softness = 0.08f;
@@ -140,7 +144,9 @@ static void *render_text_sdf(void *arg) {
 
     this_time = 0.0f;
 
-    api.sdf_text_render(txt, (uint8_t*)text_image->data, txt->dimensions.x, txt->dimensions.y, text_image->row_stride, 0.9529411f);
+    api.sdf_text_render(txt, (uint8_t*)text_image->data,
+        txt->dimensions.x, txt->dimensions.y,
+        text_image->row_stride, 0.9529411f);
     png_write_buffer("text_buffer2.png", text_image);
 
     image_buffer_t panel;

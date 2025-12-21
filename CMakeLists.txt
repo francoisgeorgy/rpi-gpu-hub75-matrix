@@ -206,6 +206,14 @@ if(BUILD_EXAMPLE)
     # Add rpath to find adjacent shared libs when running from build dir
     set_target_properties(example PROPERTIES INSTALL_RPATH "\$ORIGIN")
 
+    # --- Auto-copy assets and shaders to build directory ---
+    add_custom_command(TARGET example POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_CURRENT_SOURCE_DIR}/assets
+            $<TARGET_FILE_DIR:example>/assets
+            COMMENT "Copying assets/ to binary directory..."
+    )
+
     add_executable(example2 example2.c)
     target_link_libraries(example2
             PRIVATE

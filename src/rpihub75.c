@@ -483,7 +483,12 @@ void* hub75_display_run_pi4(const hub75_display_t *scene) {
                     color_pins        = new_mask;
 
                     // advance the global OE jitter mask 1 frame
-                    jitter_idx = (jitter_idx + 1) % JITTER_SIZE;
+                    // jitter_idx = (jitter_idx + 1) % JITTER_SIZE;
+                    if (scene->jitter_brightness) {
+                        jitter_idx = (uint16_t)((jitter_idx + 1) % JITTER_SIZE);
+                    } else {
+                        jitter_idx = 0;
+                    }
 
                     // advance to the next pixel in the bcm signal
                     offset += bit_depth;// + 1;
