@@ -62,10 +62,29 @@ pkg_check_modules(GLESV2  REQUIRED IMPORTED_TARGET glesv2)
 pkg_check_modules(GBM     REQUIRED IMPORTED_TARGET gbm)
 pkg_check_modules(EGL     REQUIRED IMPORTED_TARGET egl)
 
-# Libpng support (mirrors Makefile logic)
-pkg_check_modules(PNG IMPORTED_TARGET libpng)
+# Libpng support: Try standard find first, then pkg-config (libpng or libpng16)
+find_package(PNG)
+
 if(NOT PNG_FOUND)
-    pkg_check_modules(PNG IMPORTED_TARGET libpng16)
+    pkg_check_modules(PNG_PKG libpng)
+    if(NOT PNG_PKG_FOUND)
+        pkg_check_modules(PNG_PKG libpng16)
+endif()
+
+    if(PNG_PKG_FOUND)
+        set(PNG_FOUND TRUE)
+        set(PNG_INCLUDE_DIRS ${PNG_PKG_INCLUDE_DIRS})
+        set(PNG_LIBRARIES ${PNG_PKG_LIBRARIES})
+    endif()
+endif()
+
+if(PNG_FOUND)
+    add_compile_definitions(HAVE_LIBPNG=1)
+    # Important: Include directories globally so all targets find png.h
+    include_directories(${PNG_INCLUDE_DIRS})
+    message(STATUS "Found PNG: ${PNG_INCLUDE_DIRS}")
+else()
+    message(WARNING "PNG not found. If the build fails with 'png.h not found', install libpng-dev")
 endif()
 
 # Sources (mirrors Makefile lists)
@@ -80,10 +99,9 @@ set(SRC_COMMON
         src/transformers.c
         src/3d.c
         src/gradient.c
-        # Additions based on Makefile and current source tree
-        src/sdf.c
-        # Excluded: src/audit.c src/lists.c src/colors.c src/hub_api.c
-        # (Present on disk but not in Makefile)
+        src/text_sdf.c
+        src/compositor.c
+        src/functions.c
 )
 
 set(SRC_GPU
@@ -105,7 +123,7 @@ target_link_libraries(${LIB_BASENAME}${VARIANT_SUFFIX}
         PRIVATE m pthread rt
 )
 if(PNG_FOUND)
-    target_link_libraries(${LIB_BASENAME}${VARIANT_SUFFIX} PRIVATE PkgConfig::PNG)
+    target_link_libraries(${LIB_BASENAME}${VARIANT_SUFFIX} PRIVATE ${PNG_LIBRARIES})
 endif()
 
 set_target_properties(${LIB_BASENAME}${VARIANT_SUFFIX}
@@ -130,7 +148,7 @@ target_link_libraries(${LIB_BASENAME}_gpu${VARIANT_SUFFIX}
         PkgConfig::EGL
 )
 if(PNG_FOUND)
-    target_link_libraries(${LIB_BASENAME}_gpu${VARIANT_SUFFIX} PRIVATE PkgConfig::PNG)
+    target_link_libraries(${LIB_BASENAME}_gpu${VARIANT_SUFFIX} PRIVATE ${PNG_LIBRARIES})
 endif()
 
 set_target_properties(${LIB_BASENAME}_gpu${VARIANT_SUFFIX}

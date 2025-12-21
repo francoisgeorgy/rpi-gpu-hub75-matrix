@@ -14,10 +14,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
-#include <linux/time.h>
-#include <math.h>
 #include <string.h>
-#include <errno.h>
 #include <semaphore.h>
 #if defined(__arm__) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -31,23 +28,19 @@
 #include <sys/stat.h>
 
 //#define MEMGUARD_OVERRIDE_STDLIB
-#include "memguard2.h"
+// #include "memguard2.h"
 
 #include "lowlevel.h"
 #include "rpihub75.h"
 #include "util.h"
 #include "pixels.h"
 #include "spsc.h"
+#include "text_sdf.h"
+#include "compositor.h"
 
-#define USE_STB_IMAGE
-#ifdef USE_STB_IMAGE
-#define STB_IMAGE_IMPLEMENTATION
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wdouble-promotion"
-#include "stb_image.h"
-#pragma GCC diagnostic pop
+#define HAVE_LIBPNG 1
+#ifdef HAVE_LIBPNG
+#include <png.h>
 #endif
 
 /*
@@ -102,57 +95,79 @@ const char *vertex_shader_source =
     "}\n";
 
 /**
- * Load Texture:
- * Loads a PNG texture from the specified file path using stb_image.
- * Generates an OpenGL texture, sets texture parameters, and returns the texture ID.
+ * Load Texture using libpng
  */
-#ifdef USE_STB_IMAGE
-GLuint load_texture(const char *filePath)
+#ifdef HAVE_LIBPNG
+static GLuint load_texture(const char *filePath)
 {
-    GLuint textureID;
+    FILE *fp = fopen(filePath, "rb");
+    if (!fp) {
+        die("Failed to open texture: %s\n", filePath);
+    }
+
+    png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png_ptr) { fclose(fp); die("png_create_read_struct failed for %s\n", filePath); }
+    png_infop info_ptr = png_create_info_struct(png_ptr);
+    if (!info_ptr) { png_destroy_read_struct(&png_ptr, NULL, NULL); fclose(fp); die("png_create_info_struct failed for %s\n", filePath); }
+    if (setjmp(png_jmpbuf(png_ptr))) {
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL); fclose(fp); die("png read error for %s\n", filePath);
+    }
+    png_init_io(png_ptr, fp);
+    png_read_info(png_ptr, info_ptr);
+
+    png_uint_32 width, height;
+    int bit_depth, color_type;
+    png_get_IHDR(png_ptr, info_ptr, &width, &height, &bit_depth, &color_type, NULL, NULL, NULL);
+
+    // Normalize to 8-bit RGBA
+    if (bit_depth == 16) png_set_strip_16(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png_ptr);
+    if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE) {
+        png_set_filler(png_ptr, 0xFF, PNG_FILLER_AFTER);
+    }
+    else if (color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
+        // already GA -> expand gray to RGB
+        png_set_gray_to_rgb(png_ptr);
+    }
+    // Ensure RGB order
+    // png_set_bgr(png_ptr); // not needed generally
+
+    png_read_update_info(png_ptr, info_ptr);
+
+    size_t rowbytes = png_get_rowbytes(png_ptr, info_ptr);
+    png_bytep image_data = (png_bytep)malloc(rowbytes * height);
+    if (!image_data) {
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL); fclose(fp); die("Out of memory decoding %s\n", filePath);
+    }
+    png_bytep *row_pointers = (png_bytep*)malloc(sizeof(png_bytep) * height);
+    if (!row_pointers) {
+        free(image_data); png_destroy_read_struct(&png_ptr, &info_ptr, NULL); fclose(fp); die("Out of memory (rows) decoding %s\n", filePath);
+    }
+    for (png_uint_32 y = 0; y < height; ++y) {
+        row_pointers[y] = image_data + y * rowbytes;
+    }
+    png_read_image(png_ptr, row_pointers);
+    png_read_end(png_ptr, NULL);
+    png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+    fclose(fp);
+    free(row_pointers);
+
+    // Upload to GL
+    GLuint textureID = 0;
     glGenTextures(1, &textureID);
     glBindTexture(GL_TEXTURE_2D, textureID);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, image_data);
+    glGenerateMipmap(GL_TEXTURE_2D);
 
-    // Load the texture data from a PNG file using stb_image
-    int width, height, nrChannels;
-    unsigned char *data = stbi_load(filePath, &width, &height, &nrChannels, 0);
-    if (data)
-    {
-        // Determine the format based on the number of channels in the PNG file
-        GLenum format;
-        if (nrChannels == 1)
-            format = GL_RED;
-        else if (nrChannels == 3)
-            format = GL_RGB;
-        else if (nrChannels == 4)
-            format = GL_RGBA;
-        else
-        {
-            printf("Unsupported number of channels in PNG: %d\n", nrChannels);
-            stbi_image_free(data);
-            return 0;
-        }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
-        // Upload texture to GPU with mipmaps
-        // internalformat parameter (3rd) is GLint; our chosen 'format' is GLenum, cast to GLint to silence -Wsign-conversion
-        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)format, width, height, 0, format, GL_UNSIGNED_BYTE, data);
-        glGenerateMipmap(GL_TEXTURE_2D); // Generate mipmaps for texture
-
-        // Set texture parameters for wrapping and filtering
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);      // Wrap horizontally
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);      // Wrap vertically
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); // fast filter
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); // fast filter
-    }
-    else
-    {
-        die("Failed to load texture: %s\n", filePath);
-    }
-
-    debug("loaded texture %s [%dx%d]\n", filePath, width, height);
-    // Free image memory after loading into OpenGL
-    stbi_image_free(data);
-
+    debug("loaded texture %s [%ux%u]\n", filePath, (unsigned)width, (unsigned)height);
+    free(image_data);
     return textureID;
 }
 #endif
@@ -328,8 +343,8 @@ int open_dri_device()
     return fd;
 }
 
-#ifdef USE_STB_IMAGE
-void bind_tex(char *shader_file, char *texture_extension, GLuint unit)
+#ifdef HAVE_LIBPNG
+static void bind_tex(char *shader_file, char *texture_extension, GLuint unit)
 {
     char *chan0 = change_file_extension(shader_file, texture_extension);
     if (access(chan0, R_OK) == 0)
@@ -656,6 +671,54 @@ void cleanup_gpu_context(gpu_context_t *ctx)
     free(ctx);
 }
 
+static image_buffer_t *text_render_sdf(char *sdf_path, char *msg, float size_px, RGBA color, float weight, float outline_width, RGBA outline_color) {
+
+    // Configure font: load and scale to 64px line height 
+    sdf_font_t *font = sdf_font_load_scaled(sdf_path, 64.0f);
+    if (!font) {
+        fprintf(stderr, "[TEXT] Failed to load SDF font from '%s' (expect metrics.csv + PNGs).\n", sdf_path);
+        return NULL;
+    }
+
+    // Create text object
+    //const char msg[] = "Hello, HUB75 SDF Scroller!  ";
+    sdf_text_t *txt = sdf_text_create(font, msg);
+    txt->size_px = size_px;
+    txt->color = color;
+    txt->alpha = 254;
+    txt->y = 2.0f;
+    txt->x = 0.0f;
+    txt->dir_x = -1.0f;
+    txt->dir_y = 0.0f;
+    txt->speed = 255.0f;
+    txt->softness = 0.09f;
+    txt->effects.weight         = weight;
+    // txt->effects.glow_color     = (RGBA){192, 232, 245, 255};
+    // txt->effects.glow_radius    = Normal_clamp(1.0f);
+    txt->effects.outline_width  = Normal_clamp(outline_width); // set >0 to enable outline
+    txt->effects.outline_color  = outline_color;
+    txt->effects.outline_smooth = Normal_clamp(0.1f);
+    txt->valign = SDF_VALIGN_BOTTOM;
+         
+
+    image_buffer_t *image = malloc(sizeof(image_buffer_t));
+    
+    sdf_text_update(txt, 64);
+    size_t text_mem = (size_t)(txt->dimensions.x * txt->dimensions.y);
+    printf("Allocating text memory: %zu bytes\n", text_mem);
+    image->data = (RGBA*)calloc(text_mem, sizeof(RGBA));
+
+    sdf_text_render(txt, (uint8_t*)image->data, txt->dimensions.x, txt->dimensions.y, 4, 0.0f);
+
+    /* Cleanup */
+    sdf_text_destroy(txt);
+    sdf_font_free(font);
+    return image;
+}
+
+
+
+
 // ---------- full renderer ----------
 /**
  * @brief Primary rendering function that sets up DRM/GBM and EGL/GL contexts, compiles
@@ -667,7 +730,7 @@ void cleanup_gpu_context(gpu_context_t *ctx)
  * @param arg A pointer to a hub75_display_t structure containing rendering parameters such as shader file,
  *          dimensions, and FPS settings.
  */
-void *render_shader(void *arg)
+void *main_render_shader(void *arg)
 {
     hub75_display_t *scene = (hub75_display_t *)arg;
     debug(" ~~ render shader 2: %s\n", scene->shader_file);
@@ -704,17 +767,14 @@ void *render_shader(void *arg)
     // IMPORTANT: ensure tight unpack before any texture uploads
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-    // Optional textures
-#ifdef USE_STB_IMAGE
-
+    // Optional textures via libpng
+#ifdef HAVE_LIBPNG
     bind_tex(scene->shader_file, "channel0", 0);
     bind_tex(scene->shader_file, "channel1", 1);
-
     GLint c0_loc = glGetUniformLocation(program, "iChannel0");
     GLint c1_loc = glGetUniformLocation(program, "iChannel1");
     glUniform1i(c0_loc, 0);
     glUniform1i(c1_loc, 1);
-
 #endif
 
     // uniforms
@@ -731,6 +791,10 @@ void *render_shader(void *arg)
     const uint16_t width = scene->width;
     const uint16_t height = scene->height;
 
+
+    RGBA white = {255, 255, 255, 0};
+    RGBA black = {0, 0, 255, 0};
+    image_buffer_t *image = text_render_sdf("assets/roboto", "You are pretty good at this   ", 128.0f, white, 1.0f, 0.1f, black);
 
     // main loop
     while (scene->do_render)
@@ -773,10 +837,26 @@ void *render_shader(void *arg)
         // present after queuing readback
         // eglSwapBuffers(gpu_ctx->display, gpu_ctx->egl_surface);
 
+        int32_t xpos = 0;
         uint32_t *dst = (uint32_t *)spsc_push_ptr_begin(scene->ring_buf_mapper, 200);
         if (dst)
         {
             glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+
+            // Create image_buffer_t wrapper for destination
+            image_buffer_t dst_buffer = {
+                .dimensions = {scene->width, scene->height},
+                .row_stride = scene->width * 4,
+                .data = (RGBA*)dst
+            };
+
+            // Calculate rectangles for compositing
+            vec4 dst_rect = {(float)MAX(0, xpos), 16.0f, (float)scene->width, 168.0f};
+            int32_t spos = (xpos < 0) ? abs(xpos) : 0;
+            vec4 src_rect = {(float)MIN(image->dimensions.x, spos), 0.0f, 
+                             (float)image->dimensions.x, (float)image->dimensions.y};
+            
+            composite_rgba_over_rgba(&dst_buffer, image, dst_rect, src_rect);
             spsc_push_ptr_commit(scene->ring_buf_mapper);
         }
         else

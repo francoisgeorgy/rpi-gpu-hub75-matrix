@@ -1,4 +1,4 @@
-/**
+/*
  * rpi-gpu-hub75 Example Application
  * ---------------------------------
  * This program demonstrates the minimal steps needed to:
@@ -37,20 +37,12 @@
 #include <math.h>
 #include <time.h>
 
-// Changed the include syntax for the IDE to find the include dir.
-// #include <rpihub75/hub75gpu.h>
 #include "hub75gpu.h"
+#include "util.h"
+#include "pixels.h"
+#include "text_sdf.h"
+#include "compositor.h"
 
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wconversion"
-#pragma GCC diagnostic ignored "-Wsign-conversion"
-#pragma GCC diagnostic ignored "-Wdouble-promotion"
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
-
-#include "stb_image_write.h"
-#pragma GCC diagnostic pop
 
 // --------------- Utility Helpers (example only) -----------------
 
@@ -77,73 +69,49 @@ static bool has_extension(const char *filename, const char *extension) {
 
 
 
-static void *render_3d(void *arg) {
-
+/* ---------------- Text SDF Demo (Task 5.1) ---------------- */
+static void *render_text_sdf(void *arg) {
     hub75_display_t *scene = (hub75_display_t*)arg;
+    printf("[TEXT] SDF text scroller demo (Ctrl+C to exit)\n");
+
+    /* Get API table */
     hub75gpu_t api = hub75_api(scene);
-    scene->stride = 3;
 
-    // camera setup 
-    camera_t *cam = api.geo_camera();
-
-    // create a cube object
-    object_t    *cube       = api.geo_octahedron();
-    transform_t *cube_xform = api.geo_transform();
-    cube_xform->scale       = (vec3){1.25f, 1.25f, 1.25f};  // Scale up the cube 
-
-    // set cube edge color to red
-    for (int i=0; i<cube->edge_colors->length; ++i) {
-        cube->edge_colors->list[i] = (RGB){0, 254, 254};
+    // Configure font: load and scale to 64px line height 
+    sdf_font_t *font = api.sdf_font_load_scaled("assets/roboto", 64.0f);
+    if (!font) {
+        fprintf(stderr, "[TEXT] Failed to load SDF font from 'assets/robots' (expect metrics.csv + PNGs).\n");
+        scene->do_render = false;
+        return NULL;
     }
 
-    // build an object scene and use convenience wrappers (no need to pass os repeatedly)
-    scene3d_t *os = api.scene3d_new(1);
-    api.scene3d_set_current(os);
-    api.scene3d_set_ambient(COLOR_DARK_GREY);
-    uint16_t light1_id = api.scene3d_add_directional((light_vec3){-0.5f, 1.0f, 0.2f}, COLOR_WHITE, 1.0f, false);
-    uint16_t cube_id = api.scene3d_add_object(cube, cube_xform);
+    // Create text object
+    const char msg[] = "Hello, HUB75 SDF Scroller!  ";
+    sdf_text_t *txt = api.sdf_text_create(font, msg);
+    txt->size_px = 148.0f;
+    txt->color = (RGBA){128, 255, 128, 255};
+    txt->alpha = 200;
+    txt->x = txt->x0 = 180.0f;
+    txt->y = txt->y0 = 90.0f;
+    txt->dir_x = -1.0f;
+    txt->speed = 128.0f;
+    txt->softness = 0.08f;
+    txt->effects.weight         = 1.2f;
+    txt->effects.glow_color     = (RGBA){192, 232, 245, 255};
+    // txt->effects.glow_radius    = Normal_clamp(1.0f);
+    txt->effects.outline_width  = Normal_clamp(0.1f); // set >0 to enable outline
+    txt->effects.outline_color  = (RGBA){0, 64, 128, 255};
+    txt->effects.outline_smooth = Normal_clamp(0.1f);
+    txt->valign = SDF_VALIGN_BOTTOM;
+    api.sdf_text_update(txt, scene->width);
 
-    uint16_t frame = 0;
-    while(scene->do_render) {
+    /* Render loop */
+    const bool dump_once = true;//(dump_env && *dump_env && dump_env[0] != '0');
+    string_t *dump_path = string_new("text_debug.png", 128);
+    uint32_t frame = 0;
 
-        frame++;
-        api.frame_begin(); 
-        api.clear();
-        // float t = (float)frame * 0.008f;
-        float t = (float)frame * 0.08f;
-
-        // rotate cube and move it a bit 
-        cube_xform->rotation.x = t * 0.7f;
-        cube_xform->rotation.y = 1.14f;
-
-        // orbit camera around origin while looking at cube - closer distance with wider FOV
-        cam->position.x = 3.5f * cosf(t * 0.3f);  // Reduced distance with wider FOV for better fit
-        cam->position.z = 3.5f * sinf(t * 0.3f);  // Reduced distance with wider FOV for better fit
-        cam->target     = cube_xform->position;
-
-        // Render using scene-owned lighting (pass NULL)
-        api.render_scene3d(cam, os, NULL);
-
-        api.frame_end();
-
-        // FPS calculation
-        calculate_fps(scene->fps, scene->show_fps);
-    }
-
-    //stbi_write_png("out2.png", scene->width, scene->height, 3, scene->image, scene->width * scene->stride);
-    
-    /* cleanup */
-    api.scene3d_clear_current();
-    api_object_scene_free(os);
-
-    return NULL;
-}
-
-
-static void *render_cpu(void *arg) {
-
-    hub75_display_t *scene = (hub75_display_t*)arg;
-    printf("[CPU] CPU Single moving triangle (Ctrl+C to exit)\n");
+    //float last_time = 0.0f;
+    float this_time = 0.0f;
 
     // Random velocities (pixels/frame), small magnitudes
     float vx[3], vy[3];
@@ -164,16 +132,33 @@ static void *render_cpu(void *arg) {
 
     // Triangle base color
     // RGB color = { 255, 160, 32 };
-    RGB color1 = { 32, 255, 160 };
-    // RGB color2 = { 160, 232, 32 };
+    RGBA color1 = { 0, 255, 160, 254 };
+ 
+    printf ("text size: [%dx%d]\n", txt->dimensions.x, txt->dimensions.y);
+    image_buffer_t *text_image = image_buffer_new(txt->dimensions.x, txt->dimensions.y);
+    image_buffer_t *sin_image  = image_buffer_new(txt->dimensions.x, txt->dimensions.y);
 
-    hub75gpu_t api = hub75_api(scene);
+    this_time = 0.0f;
 
-    uint32_t frame = 0;
+    api.sdf_text_render(txt, (uint8_t*)text_image->data, txt->dimensions.x, txt->dimensions.y, text_image->row_stride, 0.9529411f);
+    png_write_buffer("text_buffer2.png", text_image);
+
+    image_buffer_t panel;
+    panel.data = scene->frame_buffer.data;
+    panel.dimensions.x = scene->frame_buffer.dimensions.x;
+    panel.dimensions.y = scene->frame_buffer.dimensions.y;
+    panel.row_stride = scene->frame_buffer.row_stride;
+
+
+    vec4 dst_rect = { 0, 16, scene->width, (float)MIN(scene->height, txt->dimensions.y) };
+    vec4 src_rect = { 0, 0, 0, (float)txt->dimensions.y};
+
+
+    txt->y = 0;
     while (scene->do_render) {
         frame++;
-        api.frame_begin(); 
-        api.clear();
+        api.frame_begin();
+        api.clear(); /* black background */
 
         for (int i = 0; i < 3; ++i) {
             tri.points[i].x += vx[i];
@@ -188,30 +173,52 @@ static void *render_cpu(void *arg) {
         color1.g = (uint8_t)(128 + 127 * sinf((float)frame * 0.03f));
         color1.b = (uint8_t)(128 + 127 * sinf((float)frame * 0.04f));
 
-        /*
-        color2.r = (uint8_t)(128 + 127 * sinf((float)frame * 0.04f + 2.0f));
-        color2.g = (uint8_t)(128 + 127 * sinf((float)frame * 0.02f + 2.0f));
-        color2.b = (uint8_t)(128 + 127 * sinf((float)frame * 0.03f + 2.0f));
-        */
 
+        // render the polygon
         api.poly(&tri, color1);
-        api.frame_end();
 
-        // FPS calculation
-        calculate_fps(scene->fps, scene->show_fps);
+        // the wrapping text time offset (0 -> wrap_mod, 0 -> wrap_mod) ...
+        float wrap_time = api.wrap(this_time, txt->wrap_mod);
+
+        // compute the x position of this frame to render the text
+        float xpos = (txt->x0 + ((float)txt->dir_x * (float)txt->speed) * wrap_time);
+        float spos = (xpos < 0) ? fabsf(xpos) : 0;
+        // calculate the start position to render the text into
+        dst_rect.x = MAX(0, xpos);
+        // compute a sliding window of the source text to render FROM
+        // calculate the start X position of the text image to render from
+        src_rect.x = MIN((float)txt->dimensions.x, spos);
+        // the end X position of the text imgae to render from
+        src_rect.z = MIN((spos + scene->width), (float)txt->dimensions.x);
+
+        apply_sine_wave_vertical(sin_image, text_image, 24.5f, 2, wrap_time);
+
+        // if we have at least 1 pixel to render, do the composite
+        composite_rgba_over_rgba(&scene->frame_buffer,
+            sin_image, 
+            dst_rect,
+            src_rect);
+
+
+        if (dump_once && frame == 120) {
+            png_write_display(dump_path, scene);
+            fprintf(stderr, "[TEXT] Wrote debug frame to %s\n", dump_path->str);
+        }
+
+        api.frame_end();
+        this_time = calculate_fps(scene->fps, scene->show_fps);
     }
 
-    //printf(" * CPU render thread calling shutdown ...\n");
-    hub75_display_request_shutdown(scene);
-    printf(" ## CPU render thread exiting...\n");
+    /* Cleanup */
+    if (dump_path) string_free(dump_path);
+    api.sdf_text_destroy(txt);
+    api.sdf_font_free(font);
     return NULL;
 }
-// ...existing code...
 
 
 // --------------- Main Entry Point --------------------------------
 int main(int argc, char **argv) {
-
     printf("rpi-gpu-hub75 example PI Hardware \"hat\": (%s)\n", ADDRESS_TYPE);
     srand((unsigned)time(NULL));
 
@@ -219,40 +226,37 @@ int main(int argc, char **argv) {
     hub75_display_t *scene = hub75_display_parse_args(argc, argv);
 
     scene->stride = 4;
-
-    // Validate configuration, allocate internal buffers, start internal threads, etc.
-    hub75_display_start(scene);
+    // Validate configuration, allocate internal buffers, etc.
+    hub75_display_bind_scene(scene);
 
     signal_handler_install();
 
-    // create RGB -> BCM mapper thread
-    if (pthread_create(&scene->mapper_thread, NULL, mapper_thread_main, scene) != 0) {
-        scene->do_render = false;
-    }
-
-    pthread_create(&scene->render_thread, NULL, render_3d, scene);
+    /* To try the text SDF demo, replace render_3d with render_text_sdf */
+    // pthread_create(&scene->render_thread, NULL, render_text_sdf, scene);
+    pthread_create(&scene->render_thread, NULL, render_text_sdf, scene);
 
     hub75_display_run(scene);
 
-    // wait for threads to exit
     hub75_display_wait(scene);
     return 0;
+
 
 
     // Decide what to render:
     //  * No -s : run CPU demo
     //  * -s path/to/file.glsl : GPU shader
     //  * -s path/to/file.(mp4|mov|...) : Video playback
+    /*
     if (scene->shader_file == NULL) {
         pthread_create(&scene->render_thread, NULL, render_cpu, scene);
     } else if (access(scene->shader_file, R_OK) == 0) {
         if (has_extension(scene->shader_file, "glsl")) {
             printf("[GPU] Shader: %s\n", scene->shader_file);
             // If your shader needs RGBA (alpha), adjust stride if desired:
-            pthread_create(&scene->render_thread, NULL, render_shader, scene);
+            pthread_create(&scene->render_thread, NULL, main_render_shader, scene);
         } else {
             printf("[GPU] Video: %s\n", scene->shader_file);
-            pthread_create(&scene->render_thread, NULL, render_video_fn, scene);
+            pthread_create(&scene->render_thread, NULL, main_render_video, scene);
         }
     } else {
         fprintf(stderr, "[WARN] Unable to open '%s'; falling back to CPU renderer.\n", scene->shader_file);
@@ -269,4 +273,5 @@ int main(int argc, char **argv) {
     // wait on threads...
     hub75_display_wait(scene);
     return 0; // not reached
+   */
 }

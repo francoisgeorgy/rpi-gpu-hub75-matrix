@@ -50,6 +50,14 @@
 #include "lowlevel.h"
 
 
+// delay execution for a number of cycles
+void asm_delay(int cycles) {
+    for (volatile int s=0;s<cycles;s++) { 
+        asm volatile ("" : : : "memory"); 
+        asm(""); 
+    }
+}
+
 
 // Graceful shutdown helpers --------------------------------------------------
 void hub75_display_request_shutdown(struct hub75_display *scene) {
@@ -69,21 +77,22 @@ void hub75_display_wait(struct hub75_display *scene) {
         printf("unable to wiat shutdown, no scene provided\n");
         return;
     } 
-    debug("* waiting for mapper to stop...\n");
+    debug(" [.] waiting for mapper thread to stop...\n");
     // mapper
     if (scene->mapper_thread) {
         pthread_t t = scene->mapper_thread;
         scene->mapper_thread = 0;
         pthread_join(t, NULL);
     }
-    debug(" * waiting for render to stop...\n");
+    debug(" [$] mapper thread exited and joined\n");
+    debug(" [.] waiting for render thread to stop...\n");
     // render
     if (scene->render_thread) {
         pthread_t t = scene->render_thread;
         scene->render_thread = 0;
         pthread_join(t, NULL);
     }
-    debug("all threads completed\n");
+    debug(" [$] render thread exited and joined\n");
 }
 
 
@@ -144,7 +153,7 @@ extern hub75_display_t *g_scene;
  * will die() if invalid configuration is found
  * @param scene 
  */
-void hub75_display_start(hub75_display_t *scene) {
+void hub75_display_bind_scene(hub75_display_t *scene) {
     debug("ports: %d, chains: %d, width: %d, height: %d, stride: %d, bit_depth: %d\n", 
         scene->num_ports, scene->num_chains, scene->width, scene->height, scene->stride, scene->bit_depth);
 
@@ -185,14 +194,25 @@ void hub75_display_start(hub75_display_t *scene) {
     // make sure the buffers are freed on re-start
     SAFE_FREE(scene->ring_buf_renderer);
     SAFE_FREE(scene->ring_buf_mapper);
-    SAFE_FREE(scene->image);
+    SAFE_FREE(scene->frame_buffer.data);
+    scene->image = NULL;
     SAFE_FREE(scene->accum);
     SAFE_FREE(scene->quant_errors_lut);
 
-    // force the buffers to be 16 byte aligned to improve auto vectorization
+    // Initialize frame_buffer structure
     size_t image_alloc = (size_t)((scene->width * scene->height) * 4);
-    scene->image = aligned_alloc(16, image_alloc);
-    memset(scene->image, 0, image_alloc);
+    scene->frame_buffer.dimensions.x = scene->width;
+    scene->frame_buffer.dimensions.y = scene->height;
+    scene->frame_buffer.row_stride = scene->width * 4;
+
+    // Allocate aligned memory for frame buffer (16 byte aligned for vectorization)
+    scene->frame_buffer.data = (RGBA*)aligned_alloc(16, image_alloc);
+    memset(scene->frame_buffer.data, 0, image_alloc);
+
+    // Compatibility shim - point legacy image pointer to frame_buffer data
+    scene->image = (uint8_t*)scene->frame_buffer.data;
+
+    /* Z-buffer is managed by scene3d_t now (allocated lazily per frame) */
 
     // bcm mapper ring, always allocate for RGBA
     if (!(scene->ring_buf_mapper = spsc_create(8, (size_t)(scene->width * scene->height * 4)))) {
@@ -213,6 +233,12 @@ void hub75_display_start(hub75_display_t *scene) {
     // allocate memory for LUT for input 8 bit RGB to 16 bit quant error value, forgot what 256 entries for R, G, B.
     // we could probably use a single LUT for all 3 channels since they are all the same...
     scene->quant_errors_lut = (uint16_t*)calloc(768*4, sizeof(uint16_t));
+
+    // create RGB -> BCM mapper thread
+    if (pthread_create(&scene->mapper_thread, NULL, main_thread_mapper, scene) != 0) {
+        debug("failed to create mapper thread! (this is a show stopper)\n");
+        scene->do_render = false;
+    }
 
     // assign the global scene pointer for shutdown access
     g_scene = scene;
@@ -344,29 +370,184 @@ static inline void io_store_barrier(void) {
 #endif
 }
 
+void* hub75_display_run_pi4(const hub75_display_t *scene) {
+
+    int cpu_model = cpu_get_pi_model();
+
+    // map the gpio address to we can control the GPIO pins
+    uint32_t *PERIBase = map_gpio(cpu_model); // for root on pi5 (/dev/mem, offset is 0xD0000)
+    // offset to the RIO registers (required for #define register access. 
+    // TODO: this needs to be improved and #define to RIOBase removed)
+    configure_gpio(PERIBase, cpu_model);
+         
+    // index into the OE jitter mask
+    // pre compute some variables. let the compiler know the alignment for optimizations
+    const uint16_t half_height = (uint16_t)scene->panel_height / 2;
+    const uint16_t width = scene->width;
+    const uint8_t  bit_depth = scene->bit_depth;
+
+    // pointer to the current bcm data to be displayed
+    ASSERT(width % 16 == 0);
+    ASSERT(half_height % 16 == 0);
+    ASSERT(bit_depth % BIT_DEPTH_ALIGNMENT == 0);
+
+    // create the OE jitter mask to control screen brightness
+    // if we are using BCM brightness, then set OE to 0 (0 is display on ironically)
+    uint32_t *jitter_mask = jitter_create(JITTER_SIZE, scene->brightness, scene->jitter_brightness);
+
+    // store the row to address mapping in an array for faster access
+    uint32_t addr_map[half_height];
+    for (int i=0; i<half_height; i++) {
+        addr_map[i] = row_to_address(i, half_height);
+    }
+
+    struct   timeval end_time, start_time;
+    time_t   last_time_s = time(NULL);
+    uint32_t frame_count = 0;
+    uint64_t frame_total = 0;
+    uint32_t last_addr   = 0;
+    uint32_t color_pins  = 0;
+    gettimeofday(&start_time, NULL);
+
+    __attribute__((unused)) uint16_t phase = 1;         // phase is where we start pulling jitter bits from
+    uint16_t jitter_idx = 0;    // jitter_mask has an extra 16K of bits in it, so overrun is ok
+    const uint32_t *bcm_signal; // pointer to the current bcm data to be displayed
+
+    debug(" [.] waiting for first frame acquisition...\n");
+
+    while (scene->do_render) {
+        bcm_signal = spsc_pop_ptr_begin(scene->ring_buf_renderer, 1000);
+        if (bcm_signal != NULL) {
+            break; // success, keep the first frame
+        }
+        debug(" [.] still waiting for first frame acquisition...\n");
+    }
+    if (bcm_signal == NULL) {
+        debug(" [!] unable to locate first rendered frame\n");
+        return NULL;
+    }
+    debug(" [$] first frame acquired\n");
+
+    // lock the memory we just touched (bcm_signal)...
+    bool is_realtime = enable_rt_and_lock_mem();
+
+    // const int max_phase = JITTER_SIZE;
+    uint32_t full_frame = 0;
+    while (scene->do_render) {
+
+        uint32_t offset = 0;
+        for (uint8_t pwm = 0; pwm < bit_depth; pwm++) {
+
+            // check for a new frame, reset jitter phase once we hit the end
+            if ((pwm & 15u) == 0u) {   // true at i = 0,16,32,...
+                // Only swap to a new frame if there is at least one additional item
+                // beyond the one we currently hold. This avoids re-popping the same slot
+                // and releasing it too early while still in use.
+                if (spsc_count(scene->ring_buf_renderer) >= 2) {
+                    // release the current frame
+                    // acquire the next frame (non-blocking)
+                    const uint32_t *tmp = spsc_pop_ptr_begin(scene->ring_buf_renderer, 0);
+                    if (tmp) {
+                        spsc_pop_ptr_commit(scene->ring_buf_renderer);
+                        bcm_signal = tmp;
+                    }
+                }
+            }
 
 
-/**
- * @brief you can cause render_forever to exit by updating the value of do_render pointer
- * EG:
- * scene->do_render = false; // will cause render_forever to exit from another thread
- * 
- */
+            frame_count++;
+            
+            for (uint16_t y = 0; y < half_height; y++) {
+                asm volatile ("" : : : "memory");  // Prevents optimization
+
+                PERIBase[7]  = addr_map[y] & ~last_addr;
+                SLOW
+                PERIBase[10] = ~addr_map[y] & last_addr;
+                SLOW
+                last_addr    = addr_map[y];
+
+                for (uint16_t x=0; x<width; x++) {
+                    asm volatile ("" : : : "memory");  // Prevents optimization
+                    uint32_t new_mask = ((bcm_signal[offset]) | jitter_mask[jitter_idx]);
+                    PERIBase[10]      = (~new_mask & color_pins) | PIN_CLK;
+                    SLOW
+                    PERIBase[7]       = (new_mask & ~color_pins);
+                    SLOW
+                    SLOW
+                    SLOW
+                    PERIBase[7]       = (new_mask) | PIN_CLK;
+
+                    SLOW
+                    SLOW
+                    SLOW
+                    color_pins        = new_mask;
+
+                    // advance the global OE jitter mask 1 frame
+                    jitter_idx = (jitter_idx + 1) % JITTER_SIZE;
+
+                    // advance to the next pixel in the bcm signal
+                    offset += bit_depth;// + 1;
+                }
+                PERIBase[7] = PIN_LATCH | PIN_OE;
+                SLOW
+                SLOW
+                PERIBase[10] = PIN_LATCH;
+                SLOW
+                SLOW
+                PERIBase[10] = PIN_OE;
+                SLOW
+           }
+
+            // if using phase, uncomment this code to advance phase each row
+            // phase += 8; if (phase >= JITTER_SIZE - (width + width)) { phase = 0; }
+        }
+        full_frame++;
+
+        if (is_realtime) {
+            if (full_frame & 1) {
+                usleep(500);      // make sure we yield enough for the kernel to service kernel tasks
+                sched_yield();
+            }
+        }
+
+        // only hit the sys call after about 4.6 seconds or so (render speed should be about 3200Hz)
+        if (frame_count > 15000) {
+            time_t current_time_s = time(NULL);  // syscalls are slow, so avoid them when possible...
+            if (UNLIKELY(current_time_s >= last_time_s + 5)) {
+                if (scene->show_fps) {
+                    gettimeofday(&end_time, NULL);
+                    double elapsed = (double)(end_time.tv_sec - start_time.tv_sec) + (double)(end_time.tv_usec - start_time.tv_usec) * 1e-6;
+                    float hz = (float)(frame_count) / (float)(elapsed);
+                    float percent = (float)(hz) / 3220.0f;
+                    debug(" [%2.2f%%] Panel Refresh Rate: %.1fHz\n", (double)(percent * 100.0f), (frame_count / elapsed));
+                    gettimeofday(&start_time, NULL);
+                }
+                frame_total += frame_count;
+                frame_count = 0;
+                last_time_s = current_time_s;
+            }
+        }
+    }
+
+    debug(" [-] display run render loop exiting. [%ld] total frames rendered\n", (frame_total + frame_count));
+
+    return NULL;
+}
+
+
 void* hub75_display_run(const hub75_display_t *scene) {
 
     int cpu_model = cpu_get_pi_model();
-    debug(" [+] render_forever CPU model %d: pinning to CPU 3\n", cpu_model);
+    debug(" [+] display_run CPU model %d: pinning to CPU 3\n", cpu_model);
     cpu_affinity(3);
 
     if (cpu_model < 2) {
         die(" [!] Unsupported CPU model detected %d\n", cpu_model);
     }
 
-    /*
     if (cpu_model < 5 ) {
-        return render_forever_pi4(scene, cpu_model);
+        return hub75_display_run_pi4(scene);
     }
-    */
 
     // map the gpio address to we can control the GPIO pins
     uint32_t *PERIBase = map_gpio(5); // for root on pi5 (/dev/mem, offset is 0xD0000)
@@ -404,9 +585,11 @@ void* hub75_display_run(const hub75_display_t *scene) {
     gettimeofday(&start_time, NULL);
 
 
-    /* cache local aliases to MMIO regs, keep them volatile */
+    // reg_out allows you to turn on bits, but will not turn bits off
     volatile uint32_t *const reg_out   = &rio->Out;
+    // reg_set allows you to set the full state of the bits, on or off
     volatile uint32_t *const reg_set   = &rioSET->Out;
+    // reg_clr allows you to only clear bits
     volatile uint32_t *const reg_clr   = &rioCLR->Out;
 
 
@@ -415,6 +598,7 @@ void* hub75_display_run(const hub75_display_t *scene) {
     const uint32_t *bcm_signal; // pointer to the current bcm data to be displayed
 
     debug(" [.] waiting for first frame acquisition...\n");
+
     while (scene->do_render) {
         bcm_signal = spsc_pop_ptr_begin(scene->ring_buf_renderer, 1000);
         if (bcm_signal != NULL) {
@@ -427,7 +611,6 @@ void* hub75_display_run(const hub75_display_t *scene) {
         return NULL;
     }
     debug(" [$] first frame acquired\n");
-
 
     // lock the memory we just touched (bcm_signal)...
     bool is_realtime = enable_rt_and_lock_mem();
@@ -488,6 +671,8 @@ void* hub75_display_run(const hub75_display_t *scene) {
                 __asm__ __volatile__("" ::: "memory");
 
                 // latch the complete row into the display
+                *reg_set = PIN_OE;                 // turn OE high to disable display during latch
+                SLOW2                              // TODO: make latch time variable
                 *reg_set = PIN_LATCH | PIN_OE;     // turn the latch and OE high
                 *reg_clr = PIN_LATCH;              // latch low <- falling edge latches data
             }
@@ -511,7 +696,9 @@ void* hub75_display_run(const hub75_display_t *scene) {
                 if (scene->show_fps) {
                     gettimeofday(&end_time, NULL);
                     double elapsed = (double)(end_time.tv_sec - start_time.tv_sec) + (double)(end_time.tv_usec - start_time.tv_usec) * 1e-6;
-                    debug(" [%%] Panel Refresh Rate (%f): %.4fHz\n", elapsed, (frame_count / elapsed));
+                    float hz = (float)(frame_count) / (float)(elapsed);
+                    float percent = (float)(hz) / 3220.0f;
+                    debug(" [%2.2f%%] Panel Refresh Rate: %.1fHz\n", (double)(percent * 100.0f), (frame_count / elapsed));
                     gettimeofday(&start_time, NULL);
                 }
                 frame_total += frame_count;
@@ -521,7 +708,7 @@ void* hub75_display_run(const hub75_display_t *scene) {
         }
     }
 
-    debug(" [-] render loop exiting. [%ld] total frames rendered\n", (frame_total + frame_count));
+    debug(" [-] display run render loop exiting. [%ld] total frames rendered\n", (frame_total + frame_count));
 
     return NULL;
 }

@@ -24,18 +24,11 @@
 #include "pixels.h"
 #include "mymath.h"
 #include "spsc.h"
+#include "compositor.h"
 
-/**
- * @brief Entry point for the mapper thread. Continuously monitors the filled ring buffer,
- *              maps the rendered GPU image to the display system, and signals frame updates.
- * 
- * @param arg: Pointer to a mapper_ctx_t structure containing context for the mapper thread, including
- *          ring buffers and scene information.
- * Returns: Pointer indicating thread termination (unused in this context).
- */
-void *mapper_thread_main(void *arg)
+void *main_thread_mapper(void *arg)
 {
-    debug(" ~~ BCM mapper thread started\n");
+    debug(" [+] BCM mapper thread starting\n");
 
     hub75_display_t *scene = (hub75_display_t *)arg;
 
@@ -52,21 +45,17 @@ void *mapper_thread_main(void *arg)
         spsc_pop_ptr_commit(scene->ring_buf_mapper);
     }
 
-    printf(" ## BCM mapper thread exiting...\n");
+    debug(" [-] BCM mapper thread exiting.\n");
     return NULL;
 }
 
-
-
 /**
- * @brief interpolate between two colors
- * 
+ * helper to get a pixel from a buffer. compiler will inline
  */
 __attribute__((hot))
-void interpolate_rgb(RGB* result, const RGB start, const RGB end, const Normal ratio) {
-    result->r = (uint8_t)(start.r + (end.r - start.r) * ratio);
-    result->g = (uint8_t)(start.g + (end.g - start.g) * ratio);
-    result->b = (uint8_t)(start.b + (end.b - start.b) * ratio);
+RGBA *buffer_get_px(const image_buffer_t *buffer, int32_t x, int32_t y) {
+    const uint32_t stride_px = buffer->row_stride / sizeof(RGBA);
+    return buffer->data + (uint32_t)y * stride_px + (uint32_t)x;
 }
 
 
@@ -1166,16 +1155,8 @@ static inline void apply_panel_brightness_q8(uint8_t * pixels, uint8_t *mapped_p
 
 
 
-/**
- * @brief this function takes the image data and maps it to the bcm signal.
- * 
- * if scene->tone_mapper is updated, new bcm bit masks will be created.
- * 
- * @param scene the scene information
- * @param image the image to map to the scene bcm data. if NULL scene->image will be used
- */
 __attribute__((hot))
-void hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image) {
+hub75_error_t hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image) {
 
     // tone map the bits for the current scene, update if the lookup table if scene tone mapping changes....
     // TODO: create per panel tone mapping tables if panels have different characteristics
@@ -1196,20 +1177,20 @@ void hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image
         if (mapped_image2 == NULL) {
             mapped_image2 = (uint8_t*)calloc(image_sz, sizeof(uint8_t));
         }
-        if (bits != NULL) { // don't leak memory!
+        if (bits != NULL) {
             SAFE_FREE(bits);
-        }   
+        }
         bits = (uint64_t*)tone_map_rgb_bits(scene, scene->bit_depth, scene->quant_errors_lut);
         build_port_luts(); // once
         debug(" [*] tone mapped bits created\n");
     }
 
-    // select our image source
-    uint8_t *image_ptr = (image == NULL) ? scene->image : image;
+    // select our image source (use frame_buffer.data as the primary source)
+    uint8_t *image_ptr = (image == NULL) ? (uint8_t*)scene->frame_buffer.data : image;
 
     if (image_ptr == NULL) {
-        debug("not mapping null image");
-        return;
+        debug(" [!!] not mapping null image");
+        return HUB75_ERR_NULL_PARAM;
     }
 
     // map the image to handle weird panel chain configurations
@@ -1238,8 +1219,8 @@ void hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image
     uint32_t *bcm_signal = (uint32_t *) spsc_push_ptr_begin(scene->ring_buf_renderer, 200);
     if (!bcm_signal) {
         // we are dropping a frame, just return
-        debug("dropping mapp frame\n");
-        return;
+        debug("dropping map frame, bcm ring buffer is full\n");
+        return HUB75_ERR_RING_BUFFER_FULL;
     }
 
     // convenience variables
@@ -1248,7 +1229,7 @@ void hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image
 
     // we only need to process half the height of the first panel, since we are clocking in
     // 2 rows at a time (upper and lower) aand 3 ports at a time
-    for (uint16_t y=0; y < half_height; y++) {
+    for (uint16_t y=0; y < half_height; y ++) {
         for (uint16_t x=0; x < width; x++) {
 
             // create the bcm signal for the current pixel, 
@@ -1262,6 +1243,7 @@ void hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image
     }
 
     spsc_push_ptr_commit(scene->ring_buf_renderer);
+    return HUB75_OK;
 }
 
 
@@ -1287,76 +1269,74 @@ float gradient_quad(uint16_t p1, uint16_t p2, uint16_t p3, uint16_t p4 __attribu
 */
 
 void hub_clear(hub75_display_t *scene) {
-    if (scene->image) {
-        size_t img_size = (size_t)(scene->width * scene->height * scene->stride);
-        memset(scene->image, 0, img_size); // always clear in case image is RGBA
+    if (scene->frame_buffer.data) {
+        size_t img_size = (size_t)(scene->frame_buffer.dimensions.x * scene->frame_buffer.dimensions.y * 4);
+        memset(scene->frame_buffer.data, 0, img_size);
     }
 }
 
 /**
- * @brief helper method to set a pixel in a 24 bpp RGB image buffer
- * 
+ * @brief helper method to set a pixel in the frame buffer
+ *
  * @param scene the scene to draw the pixel at
  * @param x horizontal position (starting at 0) clamped to scene->width
  * @param y vertical position (starting at 0) clamped to scene->height
  * @param pixel RGB value to set at pixel x,y
  */
-inline void hub_pixel(hub75_display_t *scene, const int x, const int y, const RGB pixel) {
-    const uint16_t fx = (uint16_t)MIN(x, scene->width-1);
-    const uint16_t fy = (uint16_t)MIN(y, scene->height-1);
-    const int offset = (fy * scene->width + fx) * scene->stride;
-    ASSERT(offset < scene->width * scene->height * scene->stride);
+inline void draw_pixel(hub75_display_t *scene, const int x, const int y, const RGBA pixel) {
+    const int32_t w = scene->frame_buffer.dimensions.x;
+    const int32_t h = scene->frame_buffer.dimensions.y;
+    const int32_t fx = MIN(x, w - 1);
+    const int32_t fy = MIN(y, h - 1);
+    const int32_t idx = fy * w + fx;
 
-    scene->image[offset] = (uint8_t)(pixel.r);
-    scene->image[offset + 1] = (uint8_t)(pixel.g);
-    scene->image[offset + 2] = (uint8_t)(pixel.b);
+    if (pixel.a == 255) {
+        scene->frame_buffer.data[idx] = pixel;
+        return;
+    }
+
+    composite_rgba(&scene->frame_buffer.data[idx], &pixel, &scene->frame_buffer.data[idx]);
 }
 
 /**
- * @brief helper method to set a pixel in a 24 bpp RGB image buffer, each
- * rgb channel is scaled by factor. if scaling exceeds byte storage (255)
- * the value will wrap. saturated artithmetic is still not portable....
- * 
+ * @brief helper method to set a pixel in the frame buffer with alpha blending
+ * NOTE: You probably want draw_pixel_factor for most cases
+ *
  * @param scene the scene to draw the pixel at
  * @param x horizontal position (starting at 0)
  * @param y vertical position (starting at 0)
- * @param pixel RGB value to set at pixel x,y
- */
-inline void hub_pixel_factor(hub75_display_t *scene, const int x, const int y, const RGB pixel, const float factor) {
-    const uint16_t fx = (uint8_t)MIN(x, scene->width-1);
-    const uint16_t fy = (uint8_t)MIN(y, scene->height-1);
-    const int offset = (fy * scene->width + fx) * scene->stride;
-    ASSERT(offset < scene->width * scene->height * scene->stride);
-
-    scene->image[offset] = (uint8_t)(pixel.r * factor);
-    scene->image[offset + 1] = (uint8_t)(pixel.g * factor);
-    scene->image[offset + 2] = (uint8_t)(pixel.b * factor);
-}
-
-
-
-/**
- * @brief helper method to set a pixel in a 32 bit RGBA image buffer
- * NOTE: You probably want hub_pixel_factor for most cases
+ * @param pixel RGBA value to composite at pixel x,y
  * 
- * @param scene the scene to draw the pixel at
- * @param x horizontal position (starting at 0)
- * @param y vertical position (starting at 0)
- * @param pixel RGB value to set at pixel x,y
+ * For alpha == 255 (fully opaque), uses fast direct assignment.
+ * For alpha < 255, performs proper alpha blending:
+ *   result = src * alpha + dst * (1 - alpha)
  */
-inline void hub_pixel_alpha(hub75_display_t *scene, const int x, const int y, const RGBA pixel) {
-    const uint16_t fx = (uint16_t)MIN(x, scene->width-1);
-    const uint16_t fy = (uint16_t)MIN(y, scene->height-1);
-    const int offset = (fy * scene->width + fx) * scene->stride;
-    ASSERT(scene->stride == 4);
-    ASSERT(offset < scene->width * scene->height * scene->stride);
-
-    Normal alpha = normalize_8(pixel.a);
-
-    scene->image[offset] += (uint8_t)(pixel.r * alpha);
-    scene->image[offset + 1] += (uint8_t)(pixel.g * alpha);
-    scene->image[offset + 2] += (uint8_t)(pixel.b * alpha);
-    scene->image[offset + 3] = pixel.a;
+inline void draw_pixel_alpha(hub75_display_t *scene, const int x, const int y, const RGBA pixel) {
+    const int32_t w = scene->frame_buffer.dimensions.x;
+    const int32_t h = scene->frame_buffer.dimensions.y;
+    const int32_t fx = MIN(x, w - 1);
+    const int32_t fy = MIN(y, h - 1);
+    const int32_t idx = fy * w + fx;
+    
+    RGBA *dst = &scene->frame_buffer.data[idx];
+    
+    // Fast path for fully opaque pixels - direct assignment
+    if (pixel.a == 255) {
+        *dst = pixel;
+        return;
+    }
+    
+    // Alpha compositing for semi-transparent pixels
+    if (pixel.a > 0) {
+        const uint32_t alpha = pixel.a;
+        const uint32_t inv_alpha = 255 - alpha;
+        
+        dst->r = (uint8_t)((pixel.r * alpha + dst->r * inv_alpha) / 255);
+        dst->g = (uint8_t)((pixel.g * alpha + dst->g * inv_alpha) / 255);
+        dst->b = (uint8_t)((pixel.b * alpha + dst->b * inv_alpha) / 255);
+        dst->a = (uint8_t)(alpha + (dst->a * inv_alpha) / 255);
+    }
+    // alpha == 0: no-op, pixel is fully transparent
 }
 
 
@@ -1386,9 +1366,10 @@ void hub_fill(hub75_display_t *scene, const uint16_t x1, const uint16_t y1, cons
         fy1 = fy2;
         fy2 = temp;
     }
+    RGBA pixel = {color.r, color.g, color.b, 255};
     for (int y = fy1; y <= fy2; y++) {
         for (int x = fx1; x <= fx2; x++) {
-            hub_pixel(scene, x, y, color);
+            draw_pixel(scene, x, y, pixel);
         }
     }
 }
@@ -1401,17 +1382,18 @@ void hub_circle(hub75_display_t *scene, const uint16_t centerX, const uint16_t c
     int y = 0;
     int decisionOver2 = 1 - x; // Decision variable
 
+    RGBA pixel = {color.r, color.g, color.b, 255};
 
     while (x >= y) {
-        hub_pixel(scene, centerX + x, centerY + y, color);
-        hub_pixel(scene, centerX + y, centerY + x, color);
-        hub_pixel(scene, centerX - y, centerY + x, color);
-        hub_pixel(scene, centerX - x, centerY + y, color);
+        draw_pixel(scene, centerX + x, centerY + y, pixel);
+        draw_pixel(scene, centerX + y, centerY + x, pixel);
+        draw_pixel(scene, centerX - y, centerY + x, pixel);
+        draw_pixel(scene, centerX - x, centerY + y, pixel);
 
-        hub_pixel(scene, centerX - x, centerY - y, color);
-        hub_pixel(scene, centerX - y, centerY - x, color);
-        hub_pixel(scene, centerX + y, centerY - x, color);
-        hub_pixel(scene, centerX + x, centerY - y, color);
+        draw_pixel(scene, centerX - x, centerY - y, pixel);
+        draw_pixel(scene, centerX - y, centerY - x, pixel);
+        draw_pixel(scene, centerX + y, centerY - x, pixel);
+        draw_pixel(scene, centerX + x, centerY - y, pixel);
         
         y++;
 
@@ -1436,7 +1418,7 @@ void hub_circle(hub75_display_t *scene, const uint16_t centerX, const uint16_t c
  * @param y1 end pixel y
  * @param color color to draw the line
  */
-void hub_line(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, const uint16_t x1, const uint16_t y1, RGB color) {
+void draw_line(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, const uint16_t x1, const uint16_t y1, RGBA color) {
     int dx = abs(x1 - x0);
     int dy = abs(y1 - y0);
     int sx = (x0 < x1) ? 1 : -1; // Step in the x direction
@@ -1446,7 +1428,7 @@ void hub_line(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, cons
     int mx = x0, my = y0;
 
     while (1) {
-        hub_pixel(scene, mx, my, color); // Set pixel
+        draw_pixel(scene, mx, my, color); // Set pixel
 
         // Check if we've reached the end point
         if (mx == x1 && my == y1) break;
@@ -1474,7 +1456,7 @@ void hub_line(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, cons
  * @param y1 end pixel y
  * @param color color to draw the line
  */
-void hub_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, const uint16_t x1, const uint16_t y1, const RGB color) {
+void draw_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, const uint16_t x1, const uint16_t y1, const RGBA color) {
 
 
     float fx0 = clampf((float)x0, 0, scene->width-1);
@@ -1482,10 +1464,12 @@ void hub_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, c
     float fy0 = clampf((float)y0, 0, scene->width-1);
     float fy1 = clampf((float)y1, 0, scene->width-1);
 
+    // Convert RGBA to RGB for draw_pixel_factor calls
+    RGBA rgb_color = {color.r, color.g, color.b, 255};
 
     /* handle the trivial point */
     if ((int)fx0 == (int)fx1 && (int)fy0 == (int)fy1) {
-        hub_pixel(scene, (int)fx0, (int)fy0, color);
+        draw_pixel(scene, (int)fx0, (int)fy0, color);
         return;
     }
 
@@ -1522,11 +1506,15 @@ void hub_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, c
     int xpxl1 = (int)xend;
     int ypxl1 = ipart(yend);
     if (steep) {
-        hub_pixel_factor(scene, ypxl1, xpxl1, color, rfpart(yend) * xgap);
-        hub_pixel_factor(scene, ypxl1 + 1, xpxl1, color, fpart(yend) * xgap);
+        rgb_color.a = (uint8_t)(rfpart(yend) * xgap * 255);
+        draw_pixel(scene, ypxl1, xpxl1, rgb_color);
+        rgb_color.a = (uint8_t)(fpart(yend) * xgap * 255);
+        draw_pixel(scene, ypxl1 + 1, xpxl1, rgb_color);
     } else {
-        hub_pixel_factor(scene, xpxl1, ypxl1, color, rfpart(yend) * xgap);
-        hub_pixel_factor(scene, xpxl1, ypxl1 + 1, color, fpart(yend) * xgap);
+        rgb_color.a = (uint8_t)(rfpart(yend) * xgap * 255);
+        draw_pixel(scene, xpxl1, ypxl1, rgb_color);
+        rgb_color.a = (uint8_t)(fpart(yend) * xgap * 255);
+        draw_pixel(scene, xpxl1, ypxl1 + 1, rgb_color);
     }
     float intery = yend + gradient;  // First y-intersection for the main loop
 
@@ -1537,26 +1525,174 @@ void hub_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, c
     int xpxl2 = (int)xend;
     int ypxl2 = ipart(yend);
     if (steep) {
-        hub_pixel_factor(scene, ypxl2, xpxl2, color, rfpart(yend) * xgap);
-        hub_pixel_factor(scene, ypxl2 + 1, xpxl2, color, fpart(yend) * xgap);
+        rgb_color.a = (uint8_t)(rfpart(yend) * xgap * 255);
+        draw_pixel(scene, ypxl2, xpxl2, rgb_color);
+        rgb_color.a = (uint8_t)(fpart(yend) * xgap * 255);
+        draw_pixel(scene, ypxl2 + 1, xpxl2, rgb_color);
     } else {
-        hub_pixel_factor(scene, xpxl2, ypxl2, color, rfpart(yend) * xgap);
-        hub_pixel_factor(scene, xpxl2, ypxl2 + 1, color, fpart(yend) * xgap);
+        rgb_color.a = (uint8_t)(rfpart(yend) * xgap * 255);
+        draw_pixel(scene, xpxl2, ypxl2, rgb_color);
+        rgb_color.a = (uint8_t)(fpart(yend) * xgap * 255);
+        draw_pixel(scene, xpxl2, ypxl2 + 1, rgb_color);
     }
 
     // Main loop
     if (steep) {
         for (int x = xpxl1 + 1; x < xpxl2; x++) {
-            hub_pixel_factor(scene, ipart(intery), x, color, rfpart(intery));
-            hub_pixel_factor(scene, ipart(intery) + 1, x, color, fpart(intery));
+            rgb_color.a = (uint8_t)(rfpart(intery) * 255);
+            draw_pixel(scene, ipart(intery), x, rgb_color);
+            rgb_color.a = (uint8_t)(fpart(intery) * 255);
+            draw_pixel(scene, ipart(intery) + 1, x, rgb_color);
             intery += gradient;
         }
     } else {
         for (int x = xpxl1 + 1; x < xpxl2; x++) {
-            hub_pixel_factor(scene, x, ipart(intery), color, rfpart(intery));
-            hub_pixel_factor(scene, x, ipart(intery) + 1, color, fpart(intery));
+            rgb_color.a = (uint8_t)(rfpart(intery) * 255);
+            draw_pixel(scene, x, ipart(intery), rgb_color);
+            rgb_color.a = (uint8_t)(fpart(intery) * 255);
+            draw_pixel(scene, x, ipart(intery) + 1, rgb_color);
             intery += gradient;
         }
     }
 }
 
+
+/* bilinear sample at float (sx, sy) in src image space */
+void sample_rgba_bilinear(RGBA *out,
+                                        const image_buffer_t *src,
+                                        float sx,
+                                        float sy) {
+    const int32_t max_x = src->dimensions.x - 1;
+    const int32_t max_y = src->dimensions.y - 1;
+
+    /* floor coords */
+    int32_t x0 = (int32_t)floorf(sx);
+    int32_t y0 = (int32_t)floorf(sy);
+    int32_t x1 = x0 + 1;
+    int32_t y1 = y0 + 1;
+
+    /* clamp to valid pixel range */
+    x0 = clamp_int(x0, 0, max_x);
+    x1 = clamp_int(x1, 0, max_x);
+    y0 = clamp_int(y0, 0, max_y);
+    y1 = clamp_int(y1, 0, max_y);
+
+    const Normal tx = clampf(sx - (float)x0, 0.0f, 1.0f);
+    const Normal ty = clampf(sy - (float)y0, 0.0f, 1.0f);
+
+    const RGBA *p00 = buffer_get_px(src, x0, y0);
+    const RGBA *p10 = buffer_get_px(src, x1, y0);
+    const RGBA *p01 = buffer_get_px(src, x0, y1);
+    const RGBA *p11 = buffer_get_px(src, x1, y1);
+
+    /* horizontal lerp on top and bottom rows */
+    RGBA top;
+    RGBA bottom;
+
+    top.r    = lerp_u8(p00->r, p10->r, tx);
+    top.g    = lerp_u8(p00->g, p10->g, tx);
+    top.b    = lerp_u8(p00->b, p10->b, tx);
+    top.a    = lerp_u8(p00->a, p10->a, tx);
+
+    bottom.r = lerp_u8(p01->r, p11->r, tx);
+    bottom.g = lerp_u8(p01->g, p11->g, tx);
+    bottom.b = lerp_u8(p01->b, p11->b, tx);
+    bottom.a = lerp_u8(p01->a, p11->a, tx);
+
+    /* vertical lerp between top and bottom */
+    out->r = lerp_u8(top.r,    bottom.r,    ty);
+    out->g = lerp_u8(top.g,    bottom.g,    ty);
+    out->b = lerp_u8(top.b,    bottom.b,    ty);
+    out->a = lerp_u8(top.a,    bottom.a,    ty);
+}
+
+
+/**
+ * @brief sample a grayscale texture with bilinear filtering
+ * @return the value at the floating point coordinate as a uint8_t value
+ */
+__attribute__((hot, always_inline))
+inline uint8_t sample_gray8_bilinear_buf(const uint8_t *__restrict__ pixels,
+                                             int width, int height,
+                                             float fx, float fy) {
+    // Fast path bilinear filtering for 8-bit grayscale buffers.
+    // - Uses Q8 fixed-point weights to reduce FP math pressure on ARM cores
+    // - Branchless edge handling for x1/y1
+    // - Assumes tightly-packed rows with stride == width bytes
+    if (!pixels || (width <= 0) || (height <= 0)) return 0;
+
+    // Clamp to valid texel range
+    const float maxx = (float)(width - 1);
+    const float maxy = (float)(height - 1);
+
+    // Map to texel space (pixel centers at integer coords)
+    float tx = clampf(fx - 0.5f, 0.0f, maxx);
+    float ty = clampf(fy - 0.5f, 0.0f, maxy);
+
+    int x0 = (int)tx;
+    int y0 = (int)ty;
+
+    // Fractional parts in Q8 with rounding
+    int wx = (int)((tx - (float)x0) * 256.0f + 0.5f); // 0..256
+    int wy = (int)((ty - (float)y0) * 256.0f + 0.5f);
+    if (wx > 256) wx = 256;
+    if (wy > 256) wy = 256;
+    int invx = 256 - wx;
+    int invy = 256 - wy;
+
+    // Neighbor indices with branchless clamp
+    int x1 = x0 + (x0 != (width  - 1));
+    int y1 = y0 + (y0 != (height - 1));
+
+    const uint8_t *row0 = pixels + (size_t)y0 * (size_t)width;
+    const uint8_t *row1 = pixels + (size_t)y1 * (size_t)width;
+    int p00 = row0[x0];
+    int p10 = row0[x1];
+    int p01 = row1[x0];
+    int p11 = row1[x1];
+
+    // Horizontal lerp (Q8)
+    int l0 = (p00 * invx + p10 * wx + 128) >> 8;
+    int l1 = (p01 * invx + p11 * wx + 128) >> 8;
+    // Vertical lerp (Q8)
+    int v  = (l0 * invy + l1 * wy + 128) >> 8;
+    return (uint8_t)v;
+}
+
+// Public wrapper for external linkage (used by unit tests and other TUs)
+uint8_t sdf_sample_gray8_bilinear_buf(const uint8_t *pixels, int width, int height, float fx, float fy) {
+    return sample_gray8_bilinear_buf(pixels, width, height, fx, fy);
+}
+
+
+// DEBUG
+// Stride-aware variant: identical math but uses provided row stride in bytes
+uint8_t sdf_sample_gray8_bilinear_stride(const uint8_t *pixels, int width, int height, int stride, float fx, float fy) {
+    if (!pixels | (width <= 0) | (height <= 0) | (stride <= 0)) return 0;
+    float tx = fx - 0.5f;
+    float ty = fy - 0.5f;
+    const float maxx = (float)(width - 1);
+    const float maxy = (float)(height - 1);
+    if (tx < 0.0f) tx = 0.0f; else if (tx > maxx) tx = maxx;
+    if (ty < 0.0f) ty = 0.0f; else if (ty > maxy) ty = maxy;
+    int x0 = (int)tx;
+    int y0 = (int)ty;
+    int wx = (int)((tx - (float)x0) * 256.0f + 0.5f);
+    int wy = (int)((ty - (float)y0) * 256.0f + 0.5f);
+    if (wx > 256) wx = 256;
+    if (wy > 256) wy = 256;
+    int invx = 256 - wx;
+    int invy = 256 - wy;
+    int x1 = x0 + (x0 != (width  - 1));
+    int y1 = y0 + (y0 != (height - 1));
+    const uint8_t *row0 = pixels + (size_t)y0 * (size_t)stride;
+    const uint8_t *row1 = pixels + (size_t)y1 * (size_t)stride;
+    int p00 = row0[x0];
+    int p10 = row0[x1];
+    int p01 = row1[x0];
+    int p11 = row1[x1];
+    int l0 = (p00 * invx + p10 * wx + 128) >> 8;
+    int l1 = (p01 * invx + p11 * wx + 128) >> 8;
+    int v  = (l0 * invy + l1 * wy + 128) >> 8;
+    return (uint8_t)v;
+}

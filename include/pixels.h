@@ -29,7 +29,7 @@
 #define rfpart(x) (1.0f - fpart(x)) // 1 - fractional part of x
 
 
-void *mapper_thread_main(void *arg);
+void *main_thread_mapper(void *arg);
 
 /**
  * @brief function definition to function that maps RGB image data
@@ -61,6 +61,18 @@ void update_bcm_signal_64_rgb(
 );
 
 
+void interpolate_rgb(RGB* result, const RGB* start, const RGB* end, const Normal ratio);
+
+/**
+ * helper to get a pixel from a buffer. compiler will inline
+ */
+RGBA *buffer_get_px(const image_buffer_t *buffer, int32_t x, int32_t y);
+
+static inline uint8_t u8_mul_div255(uint16_t x) {
+    // (x + 128) * 257 >> 16 is a common fast approximation.
+    return (uint8_t)((x + 128) * 257u >> 16);
+}
+
 
 /**
  * @brief this function takes the image data and maps it to the bcm signal.
@@ -70,7 +82,7 @@ void update_bcm_signal_64_rgb(
  * @param scene the scene information
  * @param image the image to map to the scene bcm data. if NULL scene->image will be used
  */
-void hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image);
+hub75_error_t hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image);
 
 
 /**
@@ -216,6 +228,25 @@ void reinhard_tone_mapper(const RGB *__restrict__ in, RGB *__restrict__ out);
  */
 void copy_tone_mapperF(const RGBF *__restrict__ in, RGBF *__restrict__ out, const float level);
 
+/**
+ * @brief Sample a tightly-packed 8-bit grayscale image at floating-point coordinates
+ * using bilinear filtering. Pixel centers are at integer+0.5 in input space.
+ * Coordinates are clamped to the valid [0..width-1] x [0..height-1] range.
+ *
+ * @param pixels  Pointer to grayscale buffer (stride == width)
+ * @param width   Image width in pixels
+ * @param height  Image height in pixels
+ * @param fx      X coordinate in pixel space
+ * @param fy      Y coordinate in pixel space
+ * @return uint8_t Bilinearly filtered sample (0..255)
+ */
+uint8_t sdf_sample_gray8_bilinear_buf(const uint8_t *pixels, int width, int height, float fx, float fy);
+
+/* bilinear sample at float (sx, sy) in src image space */
+void sample_rgba_bilinear(RGBA *out,
+                                        const image_buffer_t *src,
+                                        float sx,
+                                        float sy);
 
 /**
  * @brief create a lookup table for the pwm values for each pixel value
@@ -247,9 +278,9 @@ void *tone_map_rgb_bits(const hub75_display_t *scene, const uint8_t num_bits, ui
  * @param y0 start pixel y location
  * @param x1 end pixel x
  * @param y1 end pixel y
- * @param color color to draw the line
+ * @param color RGBA color to draw the line
  */
-void hub_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, const uint16_t x1, const uint16_t y1, const RGB color);
+void draw_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, const uint16_t x1, const uint16_t y1, const RGBA color);
 
 
 
@@ -262,32 +293,18 @@ void hub_line_aa(hub75_display_t *scene, const uint16_t x0, const uint16_t y0, c
  * @param y vertical position (starting at 0) clamped to scene->height
  * @param pixel RGB value to set at pixel x,y
  */
-void hub_pixel(hub75_display_t *scene, const int x, const int y, const RGB pixel);
-
-/**
- * @brief helper method to set a pixel in a 24 bpp RGB image buffer, each
- * rgb channel is scaled by factor. if scaling exceeds byte storage (255)
- * the value will wrap. saturated artithmatic is still not portable....
- * 
- * used to draw anti aliased lines
- * 
- * @param scene the scene to draw the pixel at
- * @param x horizontal position (starting at 0)
- * @param y vertical position (starting at 0)
- * @param pixel RGB value to set at pixel x,y
- */
-void hub_pixel_factor(hub75_display_t *scene, const int x, const int y, const RGB pixel, const float factor);
+void draw_pixel(hub75_display_t *scene, const int x, const int y, const RGBA pixel);
 
 /**
  * @brief helper method to set a pixel in a 32 bit RGBA image buffer
- * NOTE: You probably wand hub_pixel_factor for most cases
+ * NOTE: You probably wand draw_pixel_factor for most cases
  * 
  * @param scene the scene to draw the pixel at
  * @param x horizontal position (starting at 0)
  * @param y vertical position (starting at 0)
  * @param pixel RGB value to set at pixel x,y
  */
-void hub_pixel_alpha(hub75_display_t *scene, const int x, const int y, const RGBA pixel);
+void draw_pixel_alpha(hub75_display_t *scene, const int x, const int y, const RGBA pixel);
 
 /**
  * @brief fill in a rectangle from x1,y1 to x2,y2. x2,y2 do not need to be > x1,y1
@@ -321,6 +338,16 @@ float gradient_vert(uint16_t p1, uint16_t p2, uint16_t p3, uint16_t p4, float r0
 float gradient_min(uint16_t p1, uint16_t p2, uint16_t p3, uint16_t p4, float r0, float r1);
 float gradient_max(uint16_t p1, uint16_t p2, uint16_t p3, uint16_t p4, float r0, float r1);
 float gradient_quad(uint16_t p1, uint16_t p2, uint16_t p3, uint16_t p4, float r0, float r1);
+
+uint8_t sample_gray8_bilinear_buf(const uint8_t *__restrict__ pixels,
+                                             int width, int height,
+                                             float fx, float fy);
+/**
+ * Stride-aware variant of gray8 bilinear sampling. Rows are separated by 'stride' bytes.
+ * DEBUG
+ */
+uint8_t sdf_sample_gray8_bilinear_stride(const uint8_t *pixels, int width, int height, int stride, float fx, float fy);
+ 
 
 #endif
 
