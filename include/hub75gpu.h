@@ -311,7 +311,8 @@ typedef struct hub75_display {
     /**
      * @brief boolean flag to indicate that render_forever should exit.
      */
-    volatile _Atomic bool do_render;
+    // volatile _Atomic bool do_render;
+    _Atomic bool do_render;
 
     /**
      * set to true to show the FPS on the screen

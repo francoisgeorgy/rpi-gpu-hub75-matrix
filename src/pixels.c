@@ -1248,7 +1248,7 @@ void hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image
 
     // we only need to process half the height of the first panel, since we are clocking in
     // 2 rows at a time (upper and lower) aand 3 ports at a time
-    for (uint16_t y=0; y < half_height; y ++) {
+    for (uint16_t y=0; y < half_height; y++) {
         for (uint16_t x=0; x < width; x++) {
 
             // create the bcm signal for the current pixel, 

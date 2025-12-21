@@ -37,7 +37,9 @@
 #include <math.h>
 #include <time.h>
 
-#include <rpihub75/hub75gpu.h>
+// Changed the include syntax for the IDE to find the include dir.
+// #include <rpihub75/hub75gpu.h>
+#include "hub75gpu.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #pragma GCC diagnostic push
@@ -107,15 +109,16 @@ static void *render_3d(void *arg) {
         frame++;
         api.frame_begin(); 
         api.clear();
-        float t = (float)frame * 0.008f;
+        // float t = (float)frame * 0.008f;
+        float t = (float)frame * 0.08f;
 
         // rotate cube and move it a bit 
         cube_xform->rotation.x = t * 0.7f;
         cube_xform->rotation.y = 1.14f;
 
         // orbit camera around origin while looking at cube - closer distance with wider FOV
-        cam->position.x = 5.0f * cosf(t * 0.3f);  // Reduced distance with wider FOV for better fit 
-        cam->position.z = 5.0f * sinf(t * 0.3f);  // Reduced distance with wider FOV for better fit 
+        cam->position.x = 3.5f * cosf(t * 0.3f);  // Reduced distance with wider FOV for better fit
+        cam->position.z = 3.5f * sinf(t * 0.3f);  // Reduced distance with wider FOV for better fit
         cam->target     = cube_xform->position;
 
         // Render using scene-owned lighting (pass NULL)
@@ -138,6 +141,7 @@ static void *render_3d(void *arg) {
 
 
 static void *render_cpu(void *arg) {
+
     hub75_display_t *scene = (hub75_display_t*)arg;
     printf("[CPU] CPU Single moving triangle (Ctrl+C to exit)\n");
 
@@ -207,6 +211,7 @@ static void *render_cpu(void *arg) {
 
 // --------------- Main Entry Point --------------------------------
 int main(int argc, char **argv) {
+
     printf("rpi-gpu-hub75 example PI Hardware \"hat\": (%s)\n", ADDRESS_TYPE);
     srand((unsigned)time(NULL));
 
@@ -215,7 +220,7 @@ int main(int argc, char **argv) {
 
     scene->stride = 4;
 
-    // Validate configuration, allocate internal buffers, etc.
+    // Validate configuration, allocate internal buffers, start internal threads, etc.
     hub75_display_start(scene);
 
     signal_handler_install();
@@ -225,14 +230,13 @@ int main(int argc, char **argv) {
         scene->do_render = false;
     }
 
-
     pthread_create(&scene->render_thread, NULL, render_3d, scene);
 
     hub75_display_run(scene);
 
+    // wait for threads to exit
     hub75_display_wait(scene);
     return 0;
-
 
 
     // Decide what to render:
