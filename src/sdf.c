@@ -24,6 +24,11 @@
 #include <string.h>
 #include <math.h>
 
+// Suppress strict conversion warnings for this file
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+
 #include "stb_image.h"
 #include "stb_image_write.h" /* only used by the example save at the bottom */
 
@@ -49,6 +54,14 @@ typedef struct {
     int height;
     uint8_t *rgb;          /* 3*width*height bytes, row-major */
 } image_rgb;
+
+/*
+ * NOTE: The following functions are currently unused in the main build
+ * but are kept for future SDF text rendering features.
+ * They are enabled when compiling the standalone demo (SDF_TEXT_DEMO)
+ * or can be enabled by defining ENABLE_SDF_TEXT in the future.
+ */
+#if defined(SDF_TEXT_DEMO) || defined(ENABLE_SDF_TEXT)
 
 /* -----------------------------
    Small helpers
@@ -406,6 +419,8 @@ static void render_text_sdf(image_rgb *img,
         pen_x += (int)lroundf(g->advance_width);
     }
 }
+
+#endif // defined(SDF_TEXT_DEMO) || defined(ENABLE_SDF_TEXT)
 
 /* -----------------------------
    Example usage (optional)
