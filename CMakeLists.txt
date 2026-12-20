@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.21)   # PROJECT_IS_TOP_LEVEL
 project(rpi-gpu-hub75-matrix VERSION 0.3.0 LANGUAGES C)
 
 # CMake build mirroring the Makefile (libs + examples). The Makefile stays the
@@ -8,10 +8,15 @@ project(rpi-gpu-hub75-matrix VERSION 0.3.0 LANGUAGES C)
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release   -> librpihub75.so, -O3 fast-math
 #
 # Hat / colour overrides are forwarded as compile definitions, e.g. -DHZELLER=1.
+#
+# As a subproject (git submodule + add_subdirectory), link the aliases:
+#   target_link_libraries(app PRIVATE rpihub75::gpu)   # or rpihub75::rpihub75 (no GPU)
+# Examples and install rules are then off, and only the linked libraries are built.
 
-option(BUILD_EXAMPLES "Build example_runtime and the c_* starter programs" ON)
+option(BUILD_EXAMPLES "Build example_runtime and the c_* starter programs" ${PROJECT_IS_TOP_LEVEL})
+option(RPIHUB75_INSTALL "Generate install rules" ${PROJECT_IS_TOP_LEVEL})
 
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
@@ -117,6 +122,16 @@ target_link_libraries(${LIB_GPU} PUBLIC PkgConfig::FFMPEG PkgConfig::GPU)
 rpihub75_library(${LIB_CPU}_static STATIC ${SRC_COMMON})
 set_target_properties(${LIB_CPU}_static PROPERTIES OUTPUT_NAME ${LIB_CPU})
 
+# Stable names, independent of the _dbg suffix.
+add_library(rpihub75::rpihub75 ALIAS ${LIB_CPU})
+add_library(rpihub75::gpu ALIAS ${LIB_GPU})
+add_library(rpihub75::static ALIAS ${LIB_CPU}_static)
+
+# As a subproject, build only the libraries the parent links.
+if(NOT PROJECT_IS_TOP_LEVEL)
+    set_target_properties(${LIB_CPU} ${LIB_GPU} ${LIB_CPU}_static PROPERTIES EXCLUDE_FROM_ALL ON)
+endif()
+
 # -------------------------------------------------------------------- examples
 if(BUILD_EXAMPLES)
     add_executable(example_runtime examples/runtime.c)
@@ -144,11 +159,13 @@ if(BUILD_EXAMPLES)
 endif()
 
 # --------------------------------------------------------------------- install
-include(GNUInstallDirs)
-install(TARGETS ${LIB_CPU} ${LIB_GPU}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(FILES
-        include/weighted_bcm.h include/hub75gpu.h include/hub75_runtime.h include/spsc.h
-        include/pixels.h include/util.h include/rpihub75.h include/lists.h include/debug.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/rpihub75)
+if(RPIHUB75_INSTALL)
+    include(GNUInstallDirs)
+    install(TARGETS ${LIB_CPU} ${LIB_GPU}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(FILES
+            include/weighted_bcm.h include/hub75gpu.h include/hub75_runtime.h include/spsc.h
+            include/pixels.h include/util.h include/rpihub75.h include/lists.h include/debug.h
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/rpihub75)
+endif()
